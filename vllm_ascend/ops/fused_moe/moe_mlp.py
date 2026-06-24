@@ -27,6 +27,7 @@ from vllm_ascend.device.mxfp_compat import (
 )
 from vllm_ascend.ops.activation import AscendSwigluOAIAndMul
 from vllm_ascend.ops.fused_moe.moe_runtime_args import MoEMlpComputeInput
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
     dispose_tensor,
     enable_custom_op,
@@ -80,6 +81,10 @@ def _require_single_tensor_for_swiglu_quant(
     return tensor_or_list
 
 
+def _is_int4_activation_quant(act_quant_type: torch.dtype | int) -> bool:
+    return act_quant_type == torch.quint4x2
+
+
 def quant_apply_mlp(
     hidden_states: torch.Tensor,
     w1: list[torch.Tensor] | torch.Tensor,
@@ -116,6 +121,24 @@ def quant_apply_mlp(
     if w1_offset is not None:
         unquantized_hidden_states = hidden_states
         quantized_hidden_states = None
+    elif _is_int4_activation_quant(act_quant_type):
+        # W4A4 uses int4-packed activations. Some dispatch paths may return a
+        # non-null dynamic_scale while leaving activations in BF16, so only
+        # reuse the scale when the tensor is already int4-packed.
+        if hidden_states.dtype == torch.int32 and dynamic_scale is not None:
+            unquantized_hidden_states = None
+            pertoken_scale = dynamic_scale
+            quantized_hidden_states = hidden_states
+        else:
+            unquantized_hidden_states = hidden_states
+            hidden_states, pertoken_scale = DeviceOperator.npu_dynamic_quant(
+                hidden_states=hidden_states,
+                dynamic_scale=None,
+                act_quant_type=act_quant_type,
+                use_mxfp_quant=use_mxfp_quant,
+            )
+            dispose_tensor(unquantized_hidden_states)
+            quantized_hidden_states = None
     elif dynamic_scale is None:
         unquantized_hidden_states = hidden_states
         hidden_states, pertoken_scale = DeviceOperator.npu_dynamic_quant(
@@ -135,6 +158,8 @@ def quant_apply_mlp(
 
     bias1, bias2 = None, None
     _output_dtype = w2_scale[0].dtype if isinstance(w2_scale, list) else w2_scale.dtype
+    if _is_int4_activation_quant(act_quant_type):
+        _output_dtype = input_hidden_dtype
 
     weight_prefetch_method = get_weight_prefetch_method()
     if weight_prefetch_method:
@@ -164,32 +189,53 @@ def quant_apply_mlp(
             if quantized_hidden_states is not None:
                 dispose_tensor(quantized_hidden_states)
         else:
-            if w1_scale[0].dtype != torch.float32:
+            if not _is_int4_activation_quant(act_quant_type) and w1_scale[0].dtype != torch.float32:
                 w1_scale[0] = w1_scale[0].to(torch.float32)
             # gmm1: gate_up_proj
-            hidden_states = torch_npu.npu_grouped_matmul(
-                x=[hidden_states],
-                weight=w1,
-                split_item=3,
-                group_list_type=group_list_type,
-                group_type=0,
-                group_list=group_list,
-                output_dtype=torch.int32,
-            )[0]
+            if _is_int4_activation_quant(act_quant_type):
+                hidden_states = torch_npu.npu_grouped_matmul(
+                    x=[hidden_states],
+                    weight=w1,
+                    scale=w1_scale,
+                    per_token_scale=[pertoken_scale],
+                    split_item=2,
+                    group_list_type=group_list_type,
+                    group_type=0,
+                    group_list=group_list,
+                    output_dtype=_output_dtype,
+                )[0]
+            else:
+                hidden_states = torch_npu.npu_grouped_matmul(
+                    x=[hidden_states],
+                    weight=w1,
+                    split_item=3,
+                    group_list_type=group_list_type,
+                    group_type=0,
+                    group_list=group_list,
+                    output_dtype=torch.int32,
+                )[0]
             if quantized_hidden_states is not None:
                 dispose_tensor(quantized_hidden_states)
             # act_fn: swiglu
-            hidden_states, swiglu_out_scale = torch_npu.npu_dequant_swiglu_quant(
-                x=hidden_states,
-                weight_scale=w1_scale[0],
-                activation_scale=pertoken_scale,
-                bias=None,
-                quant_scale=None,
-                quant_offset=None,
-                group_index=cumsum_group_list(group_list, group_list_type, 1),
-                activate_left=True,
-                quant_mode=1,
-            )
+            if _is_int4_activation_quant(act_quant_type):
+                hidden_states = torch_npu.npu_swiglu(hidden_states)
+                hidden_states, swiglu_out_scale = DeviceOperator.npu_dynamic_quant(
+                    hidden_states=hidden_states,
+                    dynamic_scale=None,
+                    act_quant_type=act_quant_type,
+                )
+            else:
+                hidden_states, swiglu_out_scale = torch_npu.npu_dequant_swiglu_quant(
+                    x=hidden_states,
+                    weight_scale=w1_scale[0],
+                    activation_scale=pertoken_scale,
+                    bias=None,
+                    quant_scale=None,
+                    quant_offset=None,
+                    group_index=cumsum_group_list(group_list, group_list_type, 1),
+                    activate_left=True,
+                    quant_mode=1,
+                )
         # gmm2: down_proj
         hidden_states = DeviceOperator.npu_grouped_matmul_gmm2(
             hidden_states=hidden_states,
@@ -206,7 +252,7 @@ def quant_apply_mlp(
             use_bf16=use_bf16,
             use_mxfp_quant=use_mxfp_quant,
             bias=None,
-            fallback_output_dtype=w2_scale[0].dtype if isinstance(w2_scale, list) else w2_scale.dtype,
+            fallback_output_dtype=_output_dtype,
         )
     elif w1_offset is not None:
         # gmm1: gate_up_proj
@@ -286,7 +332,7 @@ def quant_apply_mlp(
             if quantized_hidden_states is not None:
                 dispose_tensor(quantized_hidden_states)
             # act_fn: swiglu
-            if HAS_TRITON:
+            if HAS_TRITON and not _is_int4_activation_quant(act_quant_type):
                 from vllm_ascend.ops.triton.activation.swiglu_quant import swiglu_quant
 
                 hidden_states, swiglu_out_scale = swiglu_quant(
@@ -294,7 +340,11 @@ def quant_apply_mlp(
                 )
             else:
                 hidden_states = torch_npu.npu_swiglu(hidden_states)
-                hidden_states, swiglu_out_scale = torch_npu.npu_dynamic_quant(hidden_states)
+                hidden_states, swiglu_out_scale = DeviceOperator.npu_dynamic_quant(
+                    hidden_states=hidden_states,
+                    dynamic_scale=None,
+                    act_quant_type=act_quant_type,
+                )
         # gmm2: down_proj
         hidden_states = DeviceOperator.npu_grouped_matmul_gmm2(
             hidden_states=hidden_states,
@@ -418,6 +468,8 @@ def unified_apply_mlp(*, mlp_compute_input: MoEMlpComputeInput) -> torch.Tensor:
         scale_type = mxfp.scale_dtype
         per_token_scale_type = mxfp.per_token_scale_dtype
         use_bf16 = mxfp.use_bf16
+    elif mlp_compute_input.quant.quant_type == QuantType.W4A4:
+        act_quant_type = torch.quint4x2
 
     return quant_apply_mlp(
         hidden_states=hidden_states,

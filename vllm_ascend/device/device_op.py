@@ -104,6 +104,8 @@ class BaseDeviceAdaptor:
             raise RuntimeError("MXFP8 MoE quantization is only supported on Ascend A5.")
 
         if dynamic_scale is None:
+            if act_quant_type == torch.quint4x2:
+                return torch_npu.npu_dynamic_quant(hidden_states, dst_type=torch.quint4x2)
             return torch_npu.npu_dynamic_quant(hidden_states)
 
         return hidden_states, dynamic_scale
